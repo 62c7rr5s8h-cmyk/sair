@@ -210,6 +210,28 @@ function isValidArg(val) {
   return true;
 }
 
+function parsePositiveInt(val, fallback) {
+  const n = parseInt(val, 10);
+  return (Number.isFinite(n) && n > 0) ? n : fallback;
+}
+
+function normalizeReasoningEffort(val) {
+  if (val === null || typeof val === "undefined") return "";
+  const s = String(val).trim().toLowerCase();
+  const allowed = ["omit", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
+  return allowed.indexOf(s) !== -1 ? s : "";
+}
+
+function normalizeHttpTimeout(rawTimeout, unit) {
+  const num = Number(rawTimeout);
+  const seconds = (Number.isFinite(num) && num > 0) ? (num > 500 ? num / 1000 : num) : 10;
+  return unit === "ms" ? Math.round(seconds * 1000) : seconds;
+}
+
+function isTimeoutError(err) {
+  return /timeout|timed?\s*out/i.test(String(err || ""));
+}
+
 function getConfiguration() {
   const defaults = {
     endpoint: "https://api.openai.com/v1/chat/completions",
@@ -220,7 +242,7 @@ function getConfiguration() {
     timeout_writing: 15,     // seconds for Writing Tools
     timeout_siri: 7,         // seconds for Siri QA (Siri client times out around 6~8s)
     timeout_vision: 10,      // seconds for Visual Intelligence
-    reasoning_effort: "low", // for reasoning-capable models (e.g. Gemini / o-series)
+    reasoning_effort: "low", // "omit" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
     max_tokens: 400,
     siri_persona_enabled: true,
     siri_prompt: "你是由 Apple 智能调用的专属伙伴。请直接、自然、口语化地回答用户指令，简明扼要，重点突出，切勿输出多余开场白或客套话。避免使用任何动作描写括号，以便语音自然播报。"
@@ -235,13 +257,20 @@ function getConfiguration() {
     defaults.fallback = isTruthy(argumentMap.fallback);
   }
   if (isValidArg(argumentMap.timeout_writing)) {
-    defaults.timeout_writing = parseInt(argumentMap.timeout_writing, 10) || 15;
+    defaults.timeout_writing = parsePositiveInt(argumentMap.timeout_writing, 15);
   }
   if (isValidArg(argumentMap.timeout_siri)) {
-    defaults.timeout_siri = parseInt(argumentMap.timeout_siri, 10) || 7;
+    defaults.timeout_siri = parsePositiveInt(argumentMap.timeout_siri, 7);
   }
   if (isValidArg(argumentMap.timeout_vision)) {
-    defaults.timeout_vision = parseInt(argumentMap.timeout_vision, 10) || 10;
+    defaults.timeout_vision = parsePositiveInt(argumentMap.timeout_vision, 10);
+  }
+  if (isValidArg(argumentMap.reasoning_effort)) {
+    const effort = normalizeReasoningEffort(argumentMap.reasoning_effort);
+    if (effort) defaults.reasoning_effort = effort;
+  }
+  if (isValidArg(argumentMap.max_tokens)) {
+    defaults.max_tokens = parsePositiveInt(argumentMap.max_tokens, 400);
   }
   if (isValidArg(argumentMap.siri_prompt)) defaults.siri_prompt = String(argumentMap.siri_prompt);
   if (isValidArg(argumentMap.siri_persona_enabled)) {
@@ -262,11 +291,18 @@ function getConfiguration() {
     defaults.fallback = isTruthy(psFallback);
   }
   const psTimeoutSiri = readPersistent("SAIR_TIMEOUT_SIRI");
-  if (psTimeoutSiri) defaults.timeout_siri = parseInt(psTimeoutSiri, 10) || 7;
+  if (psTimeoutSiri) defaults.timeout_siri = parsePositiveInt(psTimeoutSiri, 7);
   const psTimeoutWriting = readPersistent("SAIR_TIMEOUT_WRITING");
-  if (psTimeoutWriting) defaults.timeout_writing = parseInt(psTimeoutWriting, 10) || 15;
+  if (psTimeoutWriting) defaults.timeout_writing = parsePositiveInt(psTimeoutWriting, 15);
   const psTimeoutVision = readPersistent("SAIR_TIMEOUT_VISION");
-  if (psTimeoutVision) defaults.timeout_vision = parseInt(psTimeoutVision, 10) || 10;
+  if (psTimeoutVision) defaults.timeout_vision = parsePositiveInt(psTimeoutVision, 10);
+  const psReasoningEffort = readPersistent("SAIR_REASONING_EFFORT");
+  if (psReasoningEffort) {
+    const effort = normalizeReasoningEffort(psReasoningEffort);
+    if (effort) defaults.reasoning_effort = effort;
+  }
+  const psMaxTokens = readPersistent("SAIR_MAX_TOKENS");
+  if (psMaxTokens) defaults.max_tokens = parsePositiveInt(psMaxTokens, 400);
   const psSiriPrompt = readPersistent("SAIR_SIRI_PROMPT");
   if (psSiriPrompt !== null && psSiriPrompt !== undefined && psSiriPrompt !== "") defaults.siri_prompt = psSiriPrompt;
   const psPersonaEnabled = readPersistent("SAIR_SIRI_PERSONA_ENABLED");
@@ -308,16 +344,19 @@ function notify(config, title, subtitle, message, isError = false) {
 
 function fetchHttp(options, callback) {
   const method = (options.method || "GET").toUpperCase();
+  const hasBody = method !== "GET" && method !== "HEAD" && options.body !== undefined && options.body !== null;
 
-  // 1. Quantumult X ($task.fetch)
+  // 1. Quantumult X ($task.fetch) — expects timeout in milliseconds
   if (typeof $task !== "undefined" && $task && typeof $task.fetch === "function") {
     const qxOpts = {
       url: options.url,
       method: method,
       headers: options.headers || {},
-      body: options.body || "",
-      timeout: options.timeout || 10
+      timeout: normalizeHttpTimeout(options.timeout, "ms")
     };
+    if (hasBody) {
+      qxOpts.body = options.body;
+    }
     $task.fetch(qxOpts).then(
       function(resp) {
         callback(null, resp, resp.body);
@@ -331,10 +370,20 @@ function fetchHttp(options, callback) {
   }
 
   // 2. Surge / Loon / Stash / Shadowrocket ($httpClient)
+  // Loon $httpClient expects timeout in milliseconds (default 5000ms),
+  // whereas Surge / Stash / Shadowrocket expect seconds.
   if (typeof $httpClient !== "undefined" && $httpClient) {
     const fn = method === "POST" ? $httpClient.post : $httpClient.get;
     if (typeof fn === "function") {
-      fn.call($httpClient, options, function(err, resp, data) {
+      const isLoon = typeof $loon !== "undefined";
+      const clientOpts = Object.assign({}, options, {
+        timeout: normalizeHttpTimeout(options.timeout, isLoon ? "ms" : "s")
+      });
+      delete clientOpts.method;
+      if (!hasBody) {
+        delete clientOpts.body;
+      }
+      fn.call($httpClient, clientOpts, function(err, resp, data) {
         callback(err, resp, data);
       });
       return;
@@ -345,7 +394,13 @@ function fetchHttp(options, callback) {
   if (typeof ctx !== "undefined" && ctx && ctx.http) {
     const fn = method === "POST" ? ctx.http.post : ctx.http.get;
     if (typeof fn === "function") {
-      fn(options).then(
+      const egernOpts = Object.assign({}, options, {
+        timeout: normalizeHttpTimeout(options.timeout, "s")
+      });
+      if (!hasBody) {
+        delete egernOpts.body;
+      }
+      fn(egernOpts).then(
         function(resp) {
           callback(null, resp, resp.body);
         },
@@ -428,7 +483,7 @@ function handleInspectorRoute(url, config) {
       return true;
     }
 
-    const modelHeaders = { "Content-Type": "application/json" };
+    const modelHeaders = { "Accept": "application/json" };
     if (targetApiKey) {
       modelHeaders["Authorization"] = "Bearer " + targetApiKey;
     }
@@ -439,20 +494,59 @@ function handleInspectorRoute(url, config) {
       headers: modelHeaders,
       timeout: 12
     }, function(err, resp, data) {
-      if (err || !data) {
+      const jsonHeaders = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store, no-cache, must-revalidate",
+        "Access-Control-Allow-Origin": "*"
+      };
+      const bodyText = normalizeBodyToString(data);
+      const upstreamStatus = resp ? Number(resp.status || resp.statusCode || 0) : 0;
+
+      if (err || !bodyText) {
+        const timedOut = isTimeoutError(err);
+        const detailStr = err
+          ? String(err)
+          : (upstreamStatus ? ("Empty response (HTTP " + upstreamStatus + ")") : "Empty response");
         doneWithResponse({
-          status: 502,
-          headers: {
-            "Content-Type": "application/json; charset=utf-8",
-            "Cache-Control": "no-store, no-cache, must-revalidate",
-            "Access-Control-Allow-Origin": "*"
-          },
-          body: JSON.stringify({ error: "Failed to connect to provider /models", details: String(err), url: modelsUrl })
+          status: timedOut ? 504 : 502,
+          headers: jsonHeaders,
+          body: JSON.stringify({
+            error: timedOut ? "Upstream /models request timed out" : "Failed to connect to provider /models",
+            details: detailStr,
+            timeout: timedOut,
+            url: modelsUrl
+          })
         });
         return;
       }
+
+      if (upstreamStatus >= 400) {
+        let detailMsg = bodyText.slice(0, 300);
+        try {
+          const errParsed = JSON.parse(bodyText);
+          if (errParsed && errParsed.error) {
+            detailMsg = typeof errParsed.error === "string"
+              ? errParsed.error
+              : (errParsed.error.message || JSON.stringify(errParsed.error));
+          } else if (errParsed && errParsed.message) {
+            detailMsg = String(errParsed.message);
+          }
+        } catch (ignore) {}
+        doneWithResponse({
+          status: upstreamStatus,
+          headers: jsonHeaders,
+          body: JSON.stringify({
+            error: "Upstream /models returned HTTP " + upstreamStatus,
+            details: detailMsg,
+            upstream_status: upstreamStatus,
+            url: modelsUrl
+          })
+        });
+        return;
+      }
+
       try {
-        const parsed = JSON.parse(data);
+        const parsed = JSON.parse(bodyText);
         let modelList = [];
         if (Array.isArray(parsed.data)) {
           modelList = parsed.data.map(function(m) {
@@ -470,11 +564,7 @@ function handleInspectorRoute(url, config) {
         modelList = modelList.filter(Boolean);
         doneWithResponse({
           status: 200,
-          headers: {
-            "Content-Type": "application/json; charset=utf-8",
-            "Cache-Control": "no-store, no-cache, must-revalidate",
-            "Access-Control-Allow-Origin": "*"
-          },
+          headers: jsonHeaders,
           body: JSON.stringify({
             success: true,
             endpoint: modelsUrl,
@@ -486,8 +576,8 @@ function handleInspectorRoute(url, config) {
       } catch (parseErr) {
         doneWithResponse({
           status: 200,
-          headers: { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*" },
-          body: data
+          headers: jsonHeaders,
+          body: bodyText
         });
       }
     });
@@ -499,6 +589,7 @@ function handleInspectorRoute(url, config) {
     const keys = [
       "SAIR_ENDPOINT", "SAIR_API_KEY", "SAIR_MODEL", "SAIR_NOTIFY",
       "SAIR_FALLBACK", "SAIR_TIMEOUT_SIRI", "SAIR_TIMEOUT_WRITING", "SAIR_TIMEOUT_VISION",
+      "SAIR_REASONING_EFFORT", "SAIR_MAX_TOKENS",
       "SAIR_SIRI_PROMPT", "SAIR_SIRI_PERSONA_ENABLED"
     ];
     for (const k of keys) {
@@ -541,6 +632,20 @@ function handleInspectorRoute(url, config) {
       if (query.timeout_siri) { writePersistent(query.timeout_siri, "SAIR_TIMEOUT_SIRI"); updatedKeys.push("timeout_siri"); }
       if (query.timeout_writing) { writePersistent(query.timeout_writing, "SAIR_TIMEOUT_WRITING"); updatedKeys.push("timeout_writing"); }
       if (query.timeout_vision) { writePersistent(query.timeout_vision, "SAIR_TIMEOUT_VISION"); updatedKeys.push("timeout_vision"); }
+      if (query.reasoning_effort !== undefined) {
+        const effort = normalizeReasoningEffort(query.reasoning_effort);
+        if (effort) {
+          writePersistent(effort, "SAIR_REASONING_EFFORT");
+          updatedKeys.push("reasoning_effort");
+        }
+      }
+      if (query.max_tokens) {
+        const parsedMaxTokens = parsePositiveInt(query.max_tokens, 0);
+        if (parsedMaxTokens > 0) {
+          writePersistent(String(parsedMaxTokens), "SAIR_MAX_TOKENS");
+          updatedKeys.push("max_tokens");
+        }
+      }
       if (query.siri_prompt !== undefined) { writePersistent(query.siri_prompt, "SAIR_SIRI_PROMPT"); updatedKeys.push("siri_prompt"); }
       if (query.siri_persona_enabled !== undefined) {
         const val = isTruthy(query.siri_persona_enabled) ? "true" : "false";
@@ -622,9 +727,14 @@ function renderWebConfigDashboard(config, clientRuntime, updateNotice) {
   const safeModel = escapeHtml(config.model || "gpt-4o-mini");
   const notifyVal = config.notify || "error";
   const fallbackChecked = config.fallback !== false ? "checked" : "";
-  const timeoutSiri = parseInt(config.timeout_siri, 10) || 7;
-  const timeoutWriting = parseInt(config.timeout_writing, 10) || 15;
-  const timeoutVision = parseInt(config.timeout_vision, 10) || 10;
+  const timeoutSiri = parsePositiveInt(config.timeout_siri, 7);
+  const timeoutWriting = parsePositiveInt(config.timeout_writing, 15);
+  const timeoutVision = parsePositiveInt(config.timeout_vision, 10);
+  const reasoningEffortVal = normalizeReasoningEffort(config.reasoning_effort) || "low";
+  const maxTokensVal = parsePositiveInt(config.max_tokens, 400);
+  const extraEffortOption = (reasoningEffortVal === "minimal" || reasoningEffortVal === "xhigh")
+    ? `<option value="${reasoningEffortVal}" selected>${reasoningEffortVal} (当前自定义)</option>`
+    : "";
   const siriPersonaChecked = config.siri_persona_enabled !== false ? "checked" : "";
   const safeSiriPrompt = escapeHtml(config.siri_prompt || "");
   const noticeHtml = updateNotice ? `<div style="background:rgba(16,185,129,0.2);border:1px solid #10b981;padding:12px;border-radius:12px;margin-bottom:16px;font-size:13px;color:#10b981;">${escapeHtml(updateNotice)}</div>` : "";
@@ -834,10 +944,18 @@ function renderWebConfigDashboard(config, clientRuntime, updateNotice) {
       background: rgba(255, 255, 255, 0.2);
       color: var(--text);
     }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+    }
     .grid-3 {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
       gap: 10px;
+    }
+    .grid-2 > .form-group, .grid-3 > .form-group {
+      min-width: 0;
     }
     .field-hint {
       font-size: 12px;
@@ -1204,17 +1322,38 @@ function renderWebConfigDashboard(config, clientRuntime, updateNotice) {
         <div class="grid-3">
           <div class="form-group">
             <label class="form-label" for="timeout_siri">Siri 问答</label>
-            <input type="text" id="timeout_siri" name="timeout_siri" value="${timeoutSiri}" />
+            <input type="text" id="timeout_siri" name="timeout_siri" inputmode="numeric" value="${timeoutSiri}" />
           </div>
           <div class="form-group">
             <label class="form-label" for="timeout_writing">写作工具</label>
-            <input type="text" id="timeout_writing" name="timeout_writing" value="${timeoutWriting}" />
+            <input type="text" id="timeout_writing" name="timeout_writing" inputmode="numeric" value="${timeoutWriting}" />
           </div>
           <div class="form-group">
             <label class="form-label" for="timeout_vision">视觉相机</label>
-            <input type="text" id="timeout_vision" name="timeout_vision" value="${timeoutVision}" />
+            <input type="text" id="timeout_vision" name="timeout_vision" inputmode="numeric" value="${timeoutVision}" />
           </div>
         </div>
+
+        <div class="section-title">高级生成参数</div>
+        <div class="grid-2">
+          <div class="form-group" style="margin-bottom:6px;">
+            <label class="form-label" for="reasoning_effort">思考强度 (reasoning_effort)</label>
+            <select id="reasoning_effort" name="reasoning_effort">
+              <option value="none" ${reasoningEffortVal === "none" ? "selected" : ""}>none (关闭思考 · 低延迟推荐)</option>
+              <option value="low" ${reasoningEffortVal === "low" ? "selected" : ""}>low (轻度思考 · 默认)</option>
+              <option value="medium" ${reasoningEffortVal === "medium" ? "selected" : ""}>medium (中度思考)</option>
+              <option value="high" ${reasoningEffortVal === "high" ? "selected" : ""}>high (深度思考)</option>
+              <option value="max" ${reasoningEffortVal === "max" ? "selected" : ""}>max (最大思考)</option>
+              <option value="omit" ${reasoningEffortVal === "omit" ? "selected" : ""}>不发送此参数 (兼容旧接口)</option>
+              ${extraEffortOption}
+            </select>
+          </div>
+          <div class="form-group" style="margin-bottom:6px;">
+            <label class="form-label" for="max_tokens">最大输出 Token (max_tokens)</label>
+            <input type="text" id="max_tokens" name="max_tokens" inputmode="numeric" value="${maxTokensVal}" placeholder="400" />
+          </div>
+        </div>
+        <div class="field-hint" style="margin-bottom:16px;">💡 思考模型（如 deepseek-flash）的 max_tokens 同时包含思考链与正文；若开启思考模式建议调大至 1024~2048，Siri 场景建议设为 none 以降低超时风险。</div>
 
         <div class="btn-row">
           <button type="button" class="btn btn-primary" id="btnSave" onclick="saveConfig(event)">
@@ -1299,7 +1438,11 @@ function renderWebConfigDashboard(config, clientRuntime, updateNotice) {
         model.value = "gpt-4o-mini";
       } else if (name === "deepseek") {
         ep.value = "https://api.deepseek.com/v1/chat/completions";
-        model.value = "deepseek-chat";
+        model.value = "deepseek-flash";
+        var effortEl = document.getElementById("reasoning_effort");
+        if (effortEl) effortEl.value = "none";
+        showToast("已填充 deepseek 预设（deepseek-flash，已关闭思考以降低延迟）");
+        return;
       } else if (name === "gemini") {
         ep.value = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
         model.value = "gemini-2.5-flash";
@@ -1355,6 +1498,8 @@ function renderWebConfigDashboard(config, clientRuntime, updateNotice) {
       params.append("timeout_siri", document.getElementById("timeout_siri").value.trim());
       params.append("timeout_writing", document.getElementById("timeout_writing").value.trim());
       params.append("timeout_vision", document.getElementById("timeout_vision").value.trim());
+      params.append("reasoning_effort", document.getElementById("reasoning_effort").value);
+      params.append("max_tokens", document.getElementById("max_tokens").value.trim());
       params.append("siri_persona_enabled", document.getElementById("siri_persona_enabled").checked ? "true" : "false");
       params.append("siri_prompt", document.getElementById("siri_prompt").value.trim());
       params.append("format", "json");
@@ -1418,13 +1563,21 @@ function renderWebConfigDashboard(config, clientRuntime, updateNotice) {
           if (!resp.ok) {
             return resp.text().then(function(t) {
               var errMsg = "HTTP " + resp.status;
+              var isTimeout = resp.status === 504;
+              var targetUrl = "";
               try {
                 var j = JSON.parse(t);
                 if (j.error) errMsg += ": " + (j.details || j.error);
+                if (j.timeout) isTimeout = true;
+                if (j.url) targetUrl = j.url;
               } catch(ignore) {
                 if (t) errMsg += ": " + t.slice(0, 100);
               }
-              throw new Error(errMsg);
+              var reqErr = new Error(errMsg);
+              reqErr.status = resp.status;
+              reqErr.isTimeout = isTimeout || /timeout|timed?\\s*out/i.test(errMsg);
+              reqErr.targetUrl = targetUrl;
+              throw reqErr;
             });
           }
           return resp.json();
@@ -1486,7 +1639,18 @@ function renderWebConfigDashboard(config, clientRuntime, updateNotice) {
         .catch(function(err) {
           showToast("拉取失败: " + err.message, true);
           box.style.display = "block";
-          box.innerText = ["获取模型列表失败: " + err.message, "请检查 Endpoint 与 API Key 是否正确，或服务商是否支持 /models 端点。"].join(String.fromCharCode(10));
+          var hint = "请检查 Endpoint 与 API Key 是否正确，或服务商是否支持 /models 端点。";
+          if (err && (err.isTimeout || /timeout|timed?\\s*out/i.test(err.message || ""))) {
+            hint = "请求上游超时：请检查网络或代理分流规则（国内官方接口如 api.deepseek.com 建议设为 DIRECT 直连）；若刚更新插件请刷新脚本缓存后重试。";
+          } else if (err && (err.status === 401 || err.status === 403)) {
+            hint = "上游鉴权失败：请检查 API Key 是否填写正确、是否具备权限或剩余额度。";
+          }
+          var errLines = ["获取模型列表失败: " + err.message];
+          if (err && err.targetUrl) {
+            errLines.push("请求地址: " + err.targetUrl);
+          }
+          errLines.push(hint);
+          box.innerText = errLines.join(String.fromCharCode(10));
         })
         .finally(function() {
           isFetchingModels = false;
@@ -1910,10 +2074,11 @@ function replaceStreamText(originalSseBody, replyText, userPrompt, scenario) {
     prompt = stripSiriTriggerWords(prompt);
   }
 
-  // Adaptive Timeout calculation based on scenario
+  // Adaptive Timeout calculation based on scenario (normalized to seconds)
   let targetTimeout = config.timeout_siri;
   if (scenario === "writing") targetTimeout = config.timeout_writing;
   else if (scenario === "vision" || imageUrl) targetTimeout = config.timeout_vision;
+  targetTimeout = normalizeHttpTimeout(targetTimeout, "s");
 
   let finished = false;
   let failsafeTimer = null;
@@ -1989,42 +2154,74 @@ function replaceStreamText(originalSseBody, replyText, userPrompt, scenario) {
     reqHeaders["Authorization"] = "Bearer " + config.api_key;
   }
 
+  const chatPayload = {
+    model: config.model,
+    messages: [
+      { role: "system", content: systemPrompt },
+      { role: "user", content: userContent }
+    ],
+    max_tokens: config.max_tokens,
+    temperature: 0.7
+  };
+  if (config.reasoning_effort && config.reasoning_effort !== "omit") {
+    chatPayload.reasoning_effort = config.reasoning_effort;
+  }
+
   fetchHttp({
     method: "POST",
     url: config.endpoint,
     headers: reqHeaders,
-    body: JSON.stringify({
-      model: config.model,
-      messages: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: userContent }
-      ],
-      reasoning_effort: config.reasoning_effort,
-      max_tokens: config.max_tokens,
-      temperature: 0.7
-    }),
+    body: JSON.stringify(chatPayload),
     timeout: targetTimeout
   }, function(error, response, data) {
-    if (error || !data) {
-      finishWith(null, true, `上游网关连接失败: ${error || "空响应"}`);
+    const bodyText = normalizeBodyToString(data);
+    const upstreamStatus = response ? Number(response.status || response.statusCode || 0) : 0;
+    if (error || !bodyText) {
+      const detail = error || (upstreamStatus ? `空响应 (HTTP ${upstreamStatus})` : "空响应");
+      finishWith(null, true, `上游网关连接失败: ${detail}`);
       return;
     }
 
     try {
-      const resObj = JSON.parse(data);
+      const resObj = JSON.parse(bodyText);
       if (resObj.error) {
         finishWith(null, true, `模型返回错误: ${resObj.error.message || JSON.stringify(resObj.error)}`);
         return;
       }
 
-      let replyText = "";
-      if (resObj.choices && resObj.choices[0] && resObj.choices[0].message) {
-        replyText = resObj.choices[0].message.content;
-      } else {
-        replyText = typeof data === "string" ? data : JSON.stringify(resObj);
+      if (upstreamStatus >= 400) {
+        finishWith(null, true, `上游返回 HTTP ${upstreamStatus}: ${bodyText.slice(0, 120)}`);
+        return;
       }
 
-      notify(config, "SAIR 生成完成", `模型: ${config.model}`, replyText.slice(0, 40) + "...", false);
+      let replyText = "";
+      if (resObj.choices && resObj.choices[0] && resObj.choices[0].message) {
+        const msg = resObj.choices[0].message;
+        if (typeof msg.content === "string") {
+          replyText = msg.content;
+        } else if (Array.isArray(msg.content)) {
+          replyText = msg.content
+            .map(function(part) { return part && typeof part === "object" ? (part.text || "") : String(part || ""); })
+            .join("");
+        } else if (msg.content !== null && typeof msg.content !== "undefined") {
+          replyText = String(msg.content);
+        }
+
+        if (!replyText.trim()) {
+          const finishReason = resObj.choices[0].finish_reason || "empty";
+          if (msg.reasoning_content) {
+            finishWith(null, true, `模型思考耗尽导致输出为空 (${finishReason}): 请将 reasoning_effort 设为 none 或调大 max_tokens`);
+          } else {
+            finishWith(null, true, `模型返回空内容 (${finishReason})`);
+          }
+          return;
+        }
+      } else {
+        replyText = bodyText;
+      }
+
+      const safePreview = replyText.length > 40 ? replyText.slice(0, 40) + "..." : replyText;
+      notify(config, "SAIR 生成完成", `模型: ${config.model}`, safePreview, false);
 
       const modifiedBody = replaceStreamText(realBody, replyText, prompt, scenario);
       finishWith(modifiedBody);

@@ -243,17 +243,19 @@ Supported persistent store keys:
 | :--- | :--- | :--- |
 | `SAIR_ENDPOINT` | `endpoint` | `https://api.deepseek.com/v1/chat/completions` |
 | `SAIR_API_KEY` | `api_key` | `sk-...` |
-| `SAIR_MODEL` | `model` | `deepseek-chat` |
+| `SAIR_MODEL` | `model` | `deepseek-flash` |
 | `SAIR_NOTIFY` | `notify` | `error` / `all` / `none` |
 | `SAIR_FALLBACK` | `fallback` | `true` / `false` |
+| `SAIR_REASONING_EFFORT` | `reasoning_effort` | `none` / `low` / `medium` / `high` / `max` / `omit` |
+| `SAIR_MAX_TOKENS` | `max_tokens` | `400` (`1024`–`2048` recommended with thinking enabled) |
 
-### Fixed upstream request options
+### Default upstream request options
 
-The following values are currently written by [`scripts/sair_adapter.js`](scripts/sair_adapter.js) and are not module arguments:
+The following defaults are written by [`scripts/sair_adapter.js`](scripts/sair_adapter.js); `reasoning_effort` and `max_tokens` can be overridden via the Web console or persistent keys:
 
-| Option | Current value |
+| Option | Default value |
 | :--- | :--- |
-| `reasoning_effort` | `low` |
+| `reasoning_effort` | `low` (omitted from payload when set to `omit`) |
 | `max_tokens` | `400` |
 | `temperature` | `0.7` |
 
@@ -277,7 +279,7 @@ endpoint=https://generativelanguage.googleapis.com/v1beta/openai/chat/completion
 **DeepSeek**
 
 ```ini
-endpoint=https://api.deepseek.com/v1/chat/completions&api_key=sk-xxxx&model=deepseek-chat&notify=error&fallback=true
+endpoint=https://api.deepseek.com/v1/chat/completions&api_key=sk-xxxx&model=deepseek-flash&notify=error&fallback=true
 ```
 
 **OpenRouter**
