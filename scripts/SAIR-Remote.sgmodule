@@ -1,0 +1,34 @@
+#!name=SAIR - Astra Remote
+#!desc=国行 Apple 智能大模型重写模块：通过 Shadowrocket 本地脚本重写，将写作工具、Siri 问答与视觉智能透明转接至自定义 OpenAI 兼容模型。安装后开启模块，在 Safari 访问 http://sair.box 即可直达 Liquid Glass 控制台配置全部参数与人格设定。
+#!author=boitar
+#!homepage=https://github.com/boitar/sair
+#!category=AI / Automation
+#!system=ios
+
+[General]
+force-http-engine-hosts = %APPEND% sair.box, *.sair.box, sair.hub, *.sair.hub, sair.ai, *.sair.ai
+
+[Host]
+sair.box = 198.18.41.218
+sair.hub = 198.18.41.219
+sair.ai = 198.18.41.220
+
+[Rule]
+DOMAIN,sair.box,DIRECT
+DOMAIN,sair.hub,DIRECT
+DOMAIN,sair.ai,DIRECT
+DOMAIN-SUFFIX,sair.box,DIRECT
+DOMAIN-SUFFIX,sair.hub,DIRECT
+DOMAIN-SUFFIX,sair.ai,DIRECT
+
+[MITM]
+hostname = %APPEND% prod-yabuli.qianwen.com, sair.box, *.sair.box, sair.hub, *.sair.hub, sair.ai, *.sair.ai
+
+[Script]
+# SAIR Web Dashboard & Inspector Route (http://sair.box or http://sair.hub)
+SAIR Dashboard = type=http-request,pattern=^https?:\/\/(sair\.(box|hub|ai|local)|127\.0\.0\.1(:[0-9]+)?\/sair|localhost(:[0-9]+)?\/sair|prod-yabuli\.qianwen\.com\/sair)(?:[/?].*)?$,requires-body=false,timeout=15,script-path=https://raw.githubusercontent.com/62c7rr5s8h-cmyk/sair/main/scripts/sair_adapter_fixed.js
+
+# Apple Intelligence Interception Hooks
+SAIR Request = type=http-request,pattern=^https:\/\/prod-yabuli\.qianwen\.com\/.*,requires-body=true,max-size=16777216,timeout=60,script-path=https://raw.githubusercontent.com/62c7rr5s8h-cmyk/sair/main/scripts/sair_adapter_fixed.js
+
+SAIR Response = type=http-response,pattern=^https:\/\/prod-yabuli\.qianwen\.com\/.*,requires-body=true,max-size=16777216,timeout=60,script-path=https://raw.githubusercontent.com/62c7rr5s8h-cmyk/sair/main/scripts/sair_adapter_fixed.js
