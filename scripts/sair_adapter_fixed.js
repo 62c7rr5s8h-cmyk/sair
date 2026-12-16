@@ -2161,7 +2161,7 @@ function replaceStreamText(originalSseBody, replyText, userPrompt, scenario) {
       { role: "user", content: userContent }
     ],
     max_completion_tokens: config.max_tokens,
-    temperature: 0.7
+    temperature: 1
   };
   if (config.reasoning_effort && config.reasoning_effort !== "omit") {
     chatPayload.reasoning_effort = config.reasoning_effort;
